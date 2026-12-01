@@ -1,15 +1,16 @@
-import fs from 'node:fs/promises';
 import CFB from 'cfb';
 import EmlParser from './eml-parser.js';
-import MsgParser from './msg-parser.js';
+import MsgParser, { MissingMapiStreamError, msgRoot } from './msg-parser.js';
+import { checkSize, DEFAULT_EML_SIZE, hasCfbSignature, readEmailFile, sizeLimit } from './input.js';
+import { parseError } from './errors.js';
 import type {
   EmailFormat,
+  EmailFormatHint,
   EmailParserOptions,
   ParseOptions,
   ParsedEmail,
 } from './types.js';
 
-const CFB_SIGNATURE = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
 const KNOWN_EML_HEADERS = new Set([
   'bcc', 'cc', 'content-transfer-encoding', 'content-type', 'date', 'from',
   'message-id', 'mime-version', 'received', 'reply-to', 'sender', 'subject', 'to',
@@ -19,68 +20,71 @@ export function detectEmailFormat(buffer: Buffer): EmailFormat | null {
   if (!Buffer.isBuffer(buffer)) {
     throw new TypeError('Input must be a Buffer.');
   }
-  if (buffer.length >= CFB_SIGNATURE.length && buffer.subarray(0, 8).equals(CFB_SIGNATURE)) {
-    // A CFB signature is shared by Outlook MSG, Word DOC and several other
-    // compound documents. Confirm the MAPI property stream when the container
-    // is readable, while preserving a useful MSG error for truncated inputs.
-    if (buffer.length < 512) return 'msg';
+  if (hasCfbSignature(buffer)) {
     try {
       const cfb = CFB.read(buffer, { type: 'buffer' });
-      const rootIndex = cfb.FileIndex.findIndex(entry => entry.type === 5);
-      const root = cfb.FullPaths[rootIndex]?.replace(/\/?$/, '/');
-      const hasMapiProperties = root && cfb.FullPaths.some(path =>
-        path.toLowerCase() === `${root}__properties_version1.0`.toLowerCase(),
-      );
-      return hasMapiProperties ? 'msg' : null;
+      const target = (msgRoot(cfb) + '__properties_version1.0').toLowerCase();
+      return cfb.FullPaths.some(path => path.toLowerCase() === target) ? 'msg' : null;
     } catch {
       return 'msg';
     }
   }
+  return looksLikeEml(buffer) ? 'eml' : null;
+}
 
-  const sampleSize = Math.min(buffer.length, 256 * 1024);
-  const headerSample = buffer.subarray(0, sampleSize).toString('latin1');
-  const boundary = /\r?\n\r?\n/.exec(headerSample);
-  // A header-only RFC 5322 message may end immediately after the last header
-  // line, without the empty line that would normally separate the body.
-  if (!boundary && sampleSize !== buffer.length) return null;
-
-  const headerEnd = boundary?.index ?? headerSample.length;
-
-  let validHeaders = 0;
-  let knownHeaders = 0;
+function looksLikeEml(buffer: Buffer): boolean {
+  let knownHeader = false;
   let hasHeader = false;
-  let canUseMboxSeparator = true;
-  for (const line of headerSample.slice(0, headerEnd).split(/\r?\n/)) {
-    if (!line) continue;
-    if (/^[ \t]/.test(line)) {
-      if (!hasHeader) return null;
+  let start = 0;
+  while (start < buffer.length) {
+    const lf = buffer.indexOf(10, start);
+    let end = lf < 0 ? buffer.length : lf;
+    if (end > start && buffer[end - 1] === 13) end--;
+    if (end === start) break;
+    const first = start === 0;
+    const lineBytes = buffer.subarray(start, end);
+    start = lf < 0 ? buffer.length : lf + 1;
+    if (lineBytes[0] === 32 || lineBytes[0] === 9) {
+      if (!hasHeader) return false;
       continue;
     }
-    const match = /^([!-9;-~]+)\s*:/.exec(line);
-    if (!match) {
-      // Accept the optional Unix mbox envelope line before RFC 5322 headers.
-      if (canUseMboxSeparator && /^From\s+\S/.test(line)) {
-        canUseMboxSeparator = false;
-        continue;
-      }
-      return null;
-    }
+    if (first && /^From[ \t]/.test(lineBytes.toString('latin1', 0, 5)) &&
+        /^From\s+\S/.test(lineBytes.toString('latin1'))) continue;
+    const colon = lineBytes.indexOf(58);
+    if (colon <= 0) return false;
+    const name = lineBytes.toString('latin1', 0, colon).trimEnd();
+    if (!/^[!-9;-~]+$/.test(name)) return false;
     hasHeader = true;
-    canUseMboxSeparator = false;
-    validHeaders++;
-    if (KNOWN_EML_HEADERS.has(match[1].toLowerCase())) knownHeaders++;
+    if (KNOWN_EML_HEADERS.has(name.toLowerCase())) knownHeader = true;
   }
-  return validHeaders > 0 && knownHeaders > 0 ? 'eml' : null;
+  return knownHeader;
+}
+
+function formatHint(options: ParseOptions): EmailFormatHint {
+  const hint = options.format ?? 'auto';
+  if (hint !== 'auto' && hint !== 'eml' && hint !== 'msg') {
+    throw Object.assign(new RangeError(`Unsupported format option: ${String(hint)}.`), { code: 'UNSUPPORTED_FORMAT' });
+  }
+  return hint;
+}
+
+function unsupportedFormat() {
+  return parseError('UNSUPPORTED_FORMAT', 'Unsupported email format: expected an Outlook .msg or RFC/MIME .eml file.');
 }
 
 /** Auto-detecting parser for both Outlook MSG and RFC/MIME EML files. */
 class EmailParser {
   private readonly msgParser: MsgParser;
   private readonly emlParser: EmlParser;
+  private readonly emlLimit: number;
+  private readonly msgLimit: number;
 
   public constructor(options: EmailParserOptions = {}) {
-    this.msgParser = new MsgParser();
-    this.emlParser = new EmlParser(options.eml);
+    const ceiling = sizeLimit(options.maxInputSize);
+    this.emlLimit = Math.min(ceiling, sizeLimit(options.eml?.maxInputSize, DEFAULT_EML_SIZE));
+    this.msgLimit = Math.min(ceiling, sizeLimit(options.msg?.maxInputSize));
+    this.msgParser = new MsgParser({ ...options.msg, maxInputSize: Number.isFinite(this.msgLimit) ? this.msgLimit : undefined });
+    this.emlParser = new EmlParser({ ...options.eml, maxInputSize: this.emlLimit });
   }
 
   public async parse(buffer: Buffer, options: ParseOptions = {}): Promise<ParsedEmail> {
@@ -88,19 +92,24 @@ class EmailParser {
       throw new TypeError('Input must be a Buffer. Use parseFile() for file paths.');
     }
 
-    const requestedFormat = options.format ?? 'auto';
-    if (requestedFormat !== 'auto' && requestedFormat !== 'msg' && requestedFormat !== 'eml') {
-      throw new RangeError(`Unsupported format option: ${String(requestedFormat)}.`);
+    const hint = formatHint(options);
+    if (hint === 'msg' || (hint === 'auto' && hasCfbSignature(buffer))) {
+      try {
+        return this.msgParser.parse(buffer);
+      } catch (error) {
+        if (hint === 'auto' && error instanceof MissingMapiStreamError) throw unsupportedFormat();
+        throw error;
+      }
     }
-    const format = requestedFormat === 'auto' ? detectEmailFormat(buffer) : requestedFormat;
-    if (!format) {
-      throw new Error('Unsupported email format: expected an Outlook .msg or RFC/MIME .eml file.');
-    }
-    return format === 'msg' ? this.msgParser.parse(buffer) : this.emlParser.parse(buffer);
+    checkSize(buffer.length, this.emlLimit, 'eml');
+    if (hint === 'auto' && !looksLikeEml(buffer)) throw unsupportedFormat();
+    return this.emlParser.parse(buffer);
   }
 
   public async parseFile(filePath: string, options: ParseOptions = {}): Promise<ParsedEmail> {
-    return this.parse(await fs.readFile(filePath), options);
+    const hint = formatHint(options);
+    const buffer = await readEmailFile(filePath, hint, this.emlLimit, this.msgLimit);
+    return this.parse(buffer, { format: hint });
   }
 }
 

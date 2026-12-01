@@ -1,4 +1,5 @@
 import EmailParser from '../index.js';
+import type { EmailRecipient } from '../index.js';
 import path from 'node:path';
 
 const filePath = process.argv[2];
@@ -13,15 +14,19 @@ console.log('');
 
 const parser = new EmailParser();
 
+function displayAddress({ name, email }: EmailRecipient): string {
+  return name && email ? `${name} <${email}>` : name || email || 'N/A';
+}
+
 try {
   const email = await parser.parseFile(absolutePath);
 
   console.log('=== Email Summary ===');
   console.log('Format:         ', email.format.toUpperCase());
   console.log('Subject:        ', email.subject);
-  console.log('From:           ', email.from ? `${email.from.name} <${email.from.email}>` : 'N/A');
-  console.log('To:             ', email.to.map(r => `${r.name} <${r.email}>`).join('; '));
-  console.log('CC:             ', email.cc.map(r => `${r.name} <${r.email}>`).join('; '));
+  console.log('From:           ', email.from ? displayAddress(email.from) : 'N/A');
+  console.log('To:             ', email.to.map(displayAddress).join('; ') || 'N/A');
+  console.log('CC:             ', email.cc.map(displayAddress).join('; ') || 'N/A');
   console.log('Date:           ', email.sentDate ? email.sentDate.toISOString() : 'N/A');
   console.log('Message Class:  ', email.messageClass);
   console.log('Importance:     ', email.importance);
@@ -34,6 +39,9 @@ try {
     console.log('(HTML body, showing plain text extract...)');
     const stripped = email.bodyHtml.replace(/<[^>]+>/g, '').slice(0, 500);
     console.log(stripped);
+  } else if (email.bodyRtf) {
+    console.log('(RTF body)');
+    console.log(email.bodyRtf.slice(0, 500));
   } else {
     console.log('(no body content)');
   }

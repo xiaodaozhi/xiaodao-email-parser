@@ -1,6 +1,6 @@
 {
   "name": "xiaodao-email-parser",
-  "version": "2.0.4",
+  "version": "2.1.0",
   "description": "A Node.js and TypeScript email file parser that automatically detects and parses: Outlook .msg files (Compound File Binary / OLE2 + MAPI), RFC 5322 / MIME .eml files.",
   "type": "module",
   "license": "MIT",
@@ -29,23 +29,32 @@
     }
   },
   "sideEffects": false,
+  "imports": {
+    "#postal-mime": {
+      "types": "postal-mime",
+      "default": "./dist/vendor/postal-mime.js"
+    }
+  },
   "files": [
     "dist/",
     "README.ZH.md"
   ],
   "scripts": {
-    "build": "tsc",
+    "build": "node scripts/build-mime.mjs && tsc",
+    "pretest": "node scripts/build-mime.mjs",
+    "pretest:example": "node scripts/build-mime.mjs",
     "check": "npm run build && npm test",
-    "test": "node --import tsx --test test/email-parser.test.ts test/msg-parser.test.ts",
+    "test": "node --import tsx --test test/email-parser.test.ts test/msg-parser.test.ts test/parser-integration.test.ts",
     "test:example": "node --import tsx examples/parse.ts",
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "cfb": "^1.2.2",
-    "postal-mime": "^4.2.0"
+    "cfb": "^1.2.2"
   },
   "devDependencies": {
     "@types/node": "^25.9.1",
+    "esbuild": "~0.28.2",
+    "postal-mime": "4.2.0",
     "tsx": "^4.22.4",
     "typescript": "^6.0.3"
   },

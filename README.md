@@ -79,7 +79,7 @@ try {
 }
 ```
 
-Failures can include an unreadable file, an unrecognized or invalid message, or an EML size or MIME limit being exceeded.
+The error's `code` distinguishes unsupported formats (`UNSUPPORTED_FORMAT`), oversized input (`INPUT_TOO_LARGE`), MIME limits (`MIME_LIMIT`), and parse failures (`INVALID_EML`, `INVALID_MSG`). Underlying parser exceptions are available in `cause`. File system errors retain their Node.js codes, such as `ENOENT`.
 
 ## Dedicated parsers
 
@@ -109,7 +109,7 @@ const parser = new EmlParser({
 const email = await parser.parseFile('message.eml');
 ```
 
-`EmlParser` accepts inputs up to 100 MiB by default. This limit applies to EML only; `MsgParser` has no equivalent input-size option. Both `parseFile()` implementations read the entire file into memory before parsing, so the EML limit is checked after the read. For untrusted files, enforce a size limit before loading their contents and account for possible file changes between checking and reading.
+EML defaults to a 100 MiB input limit. MSG has no default size limit. Set `new EmailParser({ maxInputSize: bytes })` for a shared ceiling, or set `eml.maxInputSize` and `msg.maxInputSize` separately. The smaller of the shared and format-specific limits applies to both buffers and files. File parsing checks the size on the opened descriptor and enforces the limit during reading before passing the full content to the parser.
 
 ## API
 
@@ -142,12 +142,14 @@ await parser.parseFile(filePath, { format: 'msg' });
 ### `MsgParser`
 
 ```typescript
-new MsgParser()
+new MsgParser(options?: MsgParserOptions)
 parser.parse(buffer: Buffer): ParsedEmail
 parser.parseFile(filePath: string): ParsedEmail
 ```
 
 Parses Outlook MSG only. Both methods are synchronous and throw a descriptive error when the input is not a valid CFB/MAPI message.
+
+Options are `{ maxInputSize, inferRecipientsFromBody }`. By default, recipients come from the current message's MAPI properties and transport headers. Earlier versions also inferred recipients from body text when To was missing, which can pick up addresses from a forwarded message. To restore that behavior, set `new MsgParser({ inferRecipientsFromBody: true })` or `msg.inferRecipientsFromBody` on the unified parser. The stored MAPI Internet Message-ID takes precedence over the transport header.
 
 ### `EmlParser`
 
@@ -243,6 +245,8 @@ interface EmailAttachment {
   contentType: string;
   contentId: string | null;
   contentLocation: string | null;
+  disposition?: string | null;
+  rfc822DepthExceeded?: boolean;
   size: number;
 }
 ```
@@ -290,7 +294,7 @@ node --import tsx examples/parse.ts path/to/message.eml
 
 - Encrypted and password-protected messages are not decrypted.
 - MSG custom named properties and embedded MSG attachments are not fully expanded yet.
-- Nested EML messages beyond `maxRfc822NestingDepth` are returned as attachments rather than expanded inline. The underlying parser's `rfc822DepthExceeded` flag is not exposed in `EmailAttachment`; do not assume the attachment list contains every deeply nested payload when scanning mail.
+- Nested EML messages beyond `maxRfc822NestingDepth` are returned as attachments with `rfc822DepthExceeded` set to `true`. EML attachments retain their MIME part's `disposition` and `contentLocation` for resolving relative references in HTML.
 - For backward compatibility, `parsedHeaders` is a key-value object and repeated headers are merged. The original EML header array is available at `_rawProperties.headers`.
 - The parser only extracts content; it never executes HTML, scripts, or attachments. Treat `bodyHtml` as untrusted and sanitize it before rendering in a web page.
 

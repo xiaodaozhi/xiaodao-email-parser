@@ -198,8 +198,8 @@ describe('MsgParser', () => {
     assert.strictEqual(result.to[0].email, 'unicode@example.com');
   });
 
-  it('should parse recipients from body when internetHeaders is empty', () => {
-    const parser = new MsgParser();
+  it('can opt into parsing recipients from body when internetHeaders is empty', () => {
+    const parser = new MsgParser({ inferRecipientsFromBody: true });
     const body = 'Received: from smtp.example.com\r\nTo: <ozdagdeviren@enka.com>\r\nSubject: Test\r\n\r\nDear Ozdagdeviren,\r\nThis is a test email.';
 
     const result = parser._buildResult({

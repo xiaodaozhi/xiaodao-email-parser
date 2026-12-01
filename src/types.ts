@@ -22,7 +22,16 @@ export interface EmlParserOptions {
 }
 
 export interface EmailParserOptions {
+  /** Optional shared ceiling, in addition to the per-format limits. */
+  maxInputSize?: number;
   eml?: EmlParserOptions;
+  msg?: MsgParserOptions;
+}
+
+export interface MsgParserOptions {
+  maxInputSize?: number;
+  /** Opt in to the legacy fallback that reads recipient headers from body text. */
+  inferRecipientsFromBody?: boolean;
 }
 
 export interface EmailRecipient {
@@ -36,6 +45,8 @@ export interface EmailAttachment {
   contentType: string;
   contentId: string | null;
   contentLocation: string | null;
+  disposition?: string | null;
+  rfc822DepthExceeded?: boolean;
   size: number;
 }
 
@@ -77,14 +88,7 @@ export interface RecipientInfo {
   type: string | null;
 }
 
-export interface EmailAttachmentInfo {
-  filename: string | null;
-  content: Buffer | null;
-  contentType: string;
-  contentId: string | null;
-  contentLocation: string | null;
-  size: number;
-}
+export type EmailAttachmentInfo = EmailAttachment;
 
 export interface RawEmailData {
   properties: Record<string, unknown>;

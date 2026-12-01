@@ -79,7 +79,7 @@ try {
 }
 ```
 
-常见失败原因包括文件无法读取、邮件格式无法识别或内容无效，以及 EML 超过大小或 MIME 解析限制。
+程序可通过错误的 `code` 区分格式无法识别（`UNSUPPORTED_FORMAT`）、输入过大（`INPUT_TOO_LARGE`）、MIME 超限（`MIME_LIMIT`）和解析失败（`INVALID_EML`、`INVALID_MSG`）。底层解析异常保留在 `cause` 中。文件系统错误保留 Node.js 原有错误码，如 `ENOENT`。
 
 ## 专用解析器
 
@@ -109,7 +109,7 @@ const parser = new EmlParser({
 const email = await parser.parseFile('message.eml');
 ```
 
-`EmlParser` 默认最多接受 100 MiB 输入。该限制仅适用于 EML，`MsgParser` 没有对应的输入大小选项。两种 `parseFile()` 都会先将整个文件读入内存，再开始解析，因此 EML 的大小检查发生在读取之后。处理不可信文件时，应在加载内容前限制文件大小，并考虑检查与读取之间文件可能发生变化。
+EML 输入上限默认为 100 MiB，MSG 默认无输入上限。设置 `new EmailParser({ maxInputSize: 字节数 })` 可同时限制两种格式，也可在 `eml.maxInputSize` 和 `msg.maxInputSize` 下分别配置。共享上限和格式上限取较小值。配置的上限适用于 Buffer 和文件，文件读取时同时检查文件大小和实际读取字节数，再将完整内容交给解析器。
 
 ## API
 
@@ -142,12 +142,14 @@ await parser.parseFile(filePath, { format: 'msg' });
 ### `MsgParser`
 
 ```typescript
-new MsgParser()
+new MsgParser(options?: MsgParserOptions)
 parser.parse(buffer: Buffer): ParsedEmail
 parser.parseFile(filePath: string): ParsedEmail
 ```
 
 仅处理 Outlook MSG，所有方法都是同步方法。输入不是有效 CFB/MAPI 消息时会抛出描述性错误。
+
+可传入 `{ maxInputSize, inferRecipientsFromBody }`。默认从当前邮件的 MAPI 数据和传输头识别收件人。旧版本会在缺少 To 时尝试从正文提取收件人，可能读到转发内容中的历史地址。需要此行为时使用 `new MsgParser({ inferRecipientsFromBody: true })`，或在统一入口设置 `msg.inferRecipientsFromBody`。Message-ID 优先读取 MAPI 属性，缺失时读取邮件头。
 
 ### `EmlParser`
 
@@ -243,6 +245,8 @@ interface EmailAttachment {
   contentType: string;
   contentId: string | null;
   contentLocation: string | null;
+  disposition?: string | null;
+  rfc822DepthExceeded?: boolean;
   size: number;
 }
 ```
@@ -290,7 +294,7 @@ node --import tsx examples/parse.ts path/to/message.eml
 
 - 不解密加密或受密码保护的邮件。
 - MSG 自定义命名属性和嵌入式 MSG 附件尚未完整展开。
-- 超过 `maxRfc822NestingDepth` 的嵌套 EML 会作为附件返回，而不会继续内联展开。底层解析器的 `rfc822DepthExceeded` 标记未在 `EmailAttachment` 中暴露；扫描邮件时，不应假定附件列表已经包含所有深层嵌套的内容。
+- 超过 `maxRfc822NestingDepth` 的嵌套 EML 会作为附件返回，且 `rfc822DepthExceeded` 为 `true`。EML 附件保留所属 MIME 部件的 `disposition` 和 `contentLocation`，后者可用于关联 HTML 中引用的相对资源。
 - `parsedHeaders` 为兼容旧 API 使用键值对象；重复邮件头会合并。EML 的原始头部数组保存在 `_rawProperties.headers`。
 - 解析器只解析内容，不执行 HTML、脚本或附件。`bodyHtml` 是不可信内容，在网页中展示前应进行适当的 HTML 清理。
 

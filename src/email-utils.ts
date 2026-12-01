@@ -1,4 +1,4 @@
-import { addressParser, decodeWords } from 'postal-mime';
+import { addressParser, decodeWords } from '#postal-mime';
 import type { Address, Header } from 'postal-mime';
 import type { EmailRecipient } from './types.js';
 
@@ -9,6 +9,8 @@ const CODE_PAGE_LABELS: Record<number, string> = {
   20127: 'us-ascii',
   28591: 'iso-8859-1',
   936: 'gbk',
+  932: 'shift_jis',
+  949: 'euc-kr',
   950: 'big5',
   1250: 'windows-1250',
   1251: 'windows-1251',
@@ -24,7 +26,7 @@ const CODE_PAGE_LABELS: Record<number, string> = {
 export function parseHeaderBlock(raw: string): Record<string, string> | null {
   if (!raw.trim()) return null;
 
-  const result: Record<string, string> = {};
+  const result: Record<string, string> = Object.create(null);
   let currentKey: string | null = null;
 
   for (const line of raw.split(/\r?\n/)) {
@@ -56,7 +58,7 @@ export function parseHeaderBlock(raw: string): Record<string, string> | null {
 export function headersToRecord(headers: Header[]): Record<string, string> | null {
   if (headers.length === 0) return null;
 
-  const result: Record<string, string> = {};
+  const result: Record<string, string> = Object.create(null);
   for (const header of headers) {
     if (!HEADER_NAME_PATTERN.test(header.key)) continue;
     const key = header.key.toLowerCase();
@@ -68,11 +70,20 @@ export function headersToRecord(headers: Header[]): Record<string, string> | nul
 }
 
 export function extractRawHeaders(buffer: Buffer): string | null {
-  const source = buffer.toString('latin1');
-  const match = /\r?\n\r?\n/.exec(source);
-  const headerEnd = match?.index ?? source.length;
-  if (headerEnd === 0 || !source.slice(0, headerEnd).trim()) return null;
-  return source.slice(0, headerEnd);
+  let start = 0;
+  let end = buffer.length;
+  while (start < buffer.length) {
+    const lf = buffer.indexOf(10, start);
+    if (lf < 0) break;
+    if (lf === start || (lf === start + 1 && buffer[start] === 13)) {
+      end = Math.max(0, start - 1);
+      if (end && buffer[end - 1] === 13) end--;
+      break;
+    }
+    start = lf + 1;
+  }
+  const headers = buffer.toString('latin1', 0, end);
+  return headers.trim() ? headers : null;
 }
 
 export function decodeMimeWords(value: string | null | undefined): string | null {
@@ -144,7 +155,9 @@ export function createPreview(text: string | null | undefined, html?: string | n
     .replace(/&gt;/gi, '>');
   if (!source) return null;
   const compact = source.replace(/\s+/g, ' ').trim();
-  return compact ? compact.slice(0, 255) : null;
+  if (compact.length <= 255) return compact || null;
+  const last = compact.charCodeAt(254);
+  return compact.slice(0, last >= 0xd800 && last <= 0xdbff ? 254 : 255);
 }
 
 export function parseImportance(headers: Record<string, string> | null): 'low' | 'normal' | 'high' {
@@ -152,13 +165,12 @@ export function parseImportance(headers: Record<string, string> | null): 'low' |
   const importance = headers.importance?.trim().toLowerCase();
   if (importance === 'high') return 'high';
   if (importance === 'low') return 'low';
+  if (importance === 'normal') return 'normal';
 
   const priority = headers['x-priority'] || headers['x-msmail-priority'] || headers.priority;
-  if (/high|urgent/i.test(priority || '')) return 'high';
-  if (/low|non-urgent/i.test(priority || '')) return 'low';
-  const numeric = priority ? Number.parseInt(priority, 10) : Number.NaN;
-  if (numeric === 1 || numeric === 2) return 'high';
-  if (numeric === 4 || numeric === 5) return 'low';
+  const token = priority?.trim().toLowerCase().replace(/\s*\([^()]*\)$/, '').trim();
+  if (['high', 'highest', 'urgent', '1', '2'].includes(token ?? '')) return 'high';
+  if (['low', 'lowest', 'non-urgent', '4', '5'].includes(token ?? '')) return 'low';
   return 'normal';
 }
 

@@ -9,6 +9,7 @@ import type { PropertyTypeInfo } from './types.js';
 const PROPERTY_ENTRIES: [string, string][] = [
   // Identification
   ['0037', 'subject'],
+  ['1035', 'internetMessageId'],
   ['0e1d', 'normalizedSubject'],
 
   // Sender
@@ -37,6 +38,7 @@ const PROPERTY_ENTRIES: [string, string][] = [
   ['0e08', 'messageSize'],
   ['0e07', 'messageFlags'],
   ['3fde', 'internetCodePage'],
+  ['3ffd', 'messageCodePage'],
   ['007d', 'internetHeaders'],
 
   // Conversation

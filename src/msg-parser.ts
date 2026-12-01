@@ -1,5 +1,6 @@
 import CFB from 'cfb';
-import fs from 'node:fs';
+import { checkSize, readMsgFileSync, sizeLimit } from './input.js';
+import { parseError } from './errors.js';
 import {
   PROPERTY_IDS,
   PROPERTY_TYPES,
@@ -26,31 +27,40 @@ import type {
   EmailAttachmentInfo,
   RawEmailData,
   EntryStore,
+  MsgParserOptions,
   SubStorageBucket,
 } from './types.js';
 
-/**
- * Parser for Outlook .msg files (Compound File Binary / OLE2 format).
- *
- * Usage:
- *   const parser = new MsgParser();
- *   const email = parser.parseFile('message.msg');
- *   console.log(email.subject, email.from);
- */
+export class MissingMapiStreamError extends Error {
+  readonly code = 'INVALID_MSG';
+  constructor() {
+    super('Invalid .msg file: the root MAPI property stream is missing.');
+  }
+}
+
+export function msgRoot(cfb: ReturnType<typeof CFB.read>): string {
+  const index = cfb.FileIndex.findIndex(entry => entry.type === 5);
+  return (cfb.FullPaths[index] ?? '/').replace(/\/?$/, '/');
+}
+
+function indexRecipients(recipients: RecipientInfo[], field: 'name' | 'email') {
+  const index = new Map<string, RecipientInfo | null>();
+  for (const recipient of recipients) {
+    const key = recipient[field]?.trim().toLowerCase();
+    if (key) index.set(key, index.has(key) ? null : recipient);
+  }
+  return index;
+}
+
+/** Synchronous parser for Outlook MSG (Compound File Binary / OLE2). */
 class MsgParser {
-  private cfb!: ReturnType<typeof CFB.read>;
-  private sourceSize = 0;
-  private _entries: EntryStore = {
-    topPropsStream: null,
-    topSubstg: {},
-    recipients: {},
-    attachments: {},
-  };
+  private readonly limit: number;
+  private readonly inferRecipientsFromBody: boolean;
 
-  // ------------------------------------------------------------------
-  //  Public API
-  // ------------------------------------------------------------------
-
+  constructor(options: MsgParserOptions = {}) {
+    this.limit = sizeLimit(options.maxInputSize);
+    this.inferRecipientsFromBody = options.inferRecipientsFromBody ?? false;
+  }
   /**
    * Parse a .msg file from a Buffer.
    */
@@ -58,104 +68,65 @@ class MsgParser {
     if (!Buffer.isBuffer(buffer)) {
       throw new TypeError('Input must be a Buffer. Use parseFile() for file paths.');
     }
-    this.sourceSize = buffer.length;
+    checkSize(buffer.length, this.limit, 'msg');
+    let cfb: ReturnType<typeof CFB.read>;
     try {
-      this.cfb = CFB.read(buffer, { type: 'buffer' });
-    } catch (err: unknown) {
-      const detail = err instanceof Error ? err.message : String(err);
-      throw new Error(`Invalid .msg file: ${detail}`, { cause: err });
+      cfb = CFB.read(buffer, { type: 'buffer' });
+    } catch (cause) {
+      const detail = cause instanceof Error ? cause.message : String(cause);
+      throw parseError('INVALID_MSG', `Invalid .msg file: ${detail}`, cause);
     }
-    this._classifyEntries();
-    if (!this._entries.topPropsStream || this._entries.topPropsStream.length < 32) {
-      throw new Error('Invalid .msg file: the root MAPI property stream is missing or truncated.');
+    const entries = this._classifyEntries(cfb);
+    if (!entries.topPropsStream) throw new MissingMapiStreamError();
+    if (entries.topPropsStream.length < 32) {
+      throw parseError('INVALID_MSG', 'Invalid .msg file: the root MAPI property stream is truncated.');
     }
-    return this._assembleMessage();
+    const properties = this._readBucket(entries.topPropsStream, entries.topSubstg, 32);
+    const codePage = this._stringCodePage(properties);
+    return this._buildResult({
+      properties,
+      recipients: this._parseRecipients(entries.recipients, codePage),
+      attachments: this._parseAttachments(entries.attachments, codePage),
+      size: buffer.length,
+    });
   }
 
   /**
    * Parse a .msg file from a file path (synchronous).
    */
   public parseFile(filePath: string): ParsedEmail {
-    return this.parse(fs.readFileSync(filePath));
+    return this.parse(readMsgFileSync(filePath, this.limit));
   }
 
   // ------------------------------------------------------------------
   //  CFB entry classification
   // ------------------------------------------------------------------
 
-  private _classifyEntries(): void {
-    this._entries = {
-      topPropsStream: null,
-      topSubstg: {},
-      recipients: {},
-      attachments: {},
-    };
-
-    // Find the root entry's path — CFB may use '/' or 'Root Entry/' etc.
-    const rootPath = this._findRootPath();
-
-    for (let i = 0; i < this.cfb.FullPaths.length; i++) {
-      const path = this.cfb.FullPaths[i];
-      const entry = this.cfb.FileIndex[i];
-
-      if (!entry || !path) continue;
-      if (!entry.content || entry.type === 5) continue;
-
-      const name = this._entryName(path);
-      const content = Buffer.from(entry.content);
-
-      // Determine parent directory path
-      const parentPath = this._parentPath(path);
-
-      if (this._isRootChild(parentPath, rootPath)) {
-        // Direct child of root → top-level property or substg stream
-        this._classifyTopLevel(name, content);
+  private _classifyEntries(cfb: ReturnType<typeof CFB.read>): EntryStore {
+    const entries: EntryStore = { topPropsStream: null, topSubstg: {}, recipients: {}, attachments: {} };
+    const root = msgRoot(cfb);
+    for (const [i, path] of cfb.FullPaths.entries()) {
+      const entry = cfb.FileIndex[i];
+      if (entry?.type !== 2 || !entry.content || !path.startsWith(root)) continue;
+      const parts = path.slice(root.length).toLowerCase().split('/');
+      if (parts.length > 2) continue;
+      const name = parts[parts.length - 1];
+      const isProperties = name === '__properties_version1.0';
+      const tag = /^__substg1\.0_([\da-f]{8})$/.exec(name)?.[1];
+      if (!isProperties && !(tag && PROPERTY_IDS[tag.slice(0, 4)])) continue;
+      // Only the returned binary values need their own backing memory.
+      const content = Buffer.from(entry.content.buffer, entry.content.byteOffset, entry.content.byteLength);
+      if (parts.length === 1) {
+        if (isProperties) entries.topPropsStream = content;
+        else if (tag) entries.topSubstg[tag] = content;
       } else {
-        // Child of a sub-storage → recipient or attachment property
-        const storageName = this._entryName(parentPath);
-        if (storageName.startsWith('__recip_version1.0_#')) {
-          const idx = storageName.slice('__recip_version1.0_#'.length);
-          this._addToBucket(this._entries.recipients, idx, name, content);
-        } else if (storageName.startsWith('__attach_version1.0_#')) {
-          const idx = storageName.slice('__attach_version1.0_#'.length);
-          this._addToBucket(this._entries.attachments, idx, name, content);
-        }
+        const storage = /^__(recip|attach)_version1\.0_#([\da-f]{8})$/.exec(parts[0]);
+        if (!storage) continue;
+        const buckets = storage[1] === 'recip' ? entries.recipients : entries.attachments;
+        this._addToBucket(buckets, storage[2], name, content);
       }
     }
-  }
-
-  /**
-   * Find the root entry's FullPath from the CFB structure.
-   * Root entry always has type === 5.
-   */
-  private _findRootPath(): string {
-    for (let i = 0; i < this.cfb.FileIndex.length; i++) {
-      if (this?.cfb?.FileIndex?.[i]?.type === 5) {
-        let rootPath = this.cfb.FullPaths[i];
-        if (!rootPath) continue;
-        if (!rootPath.endsWith('/')) rootPath += '/';
-        return rootPath;
-      }
-    }
-    return '/'; // fallback
-  }
-
-  /**
-   * Check whether `parentPath` is the root (i.e. the entry is a top-level child).
-   */
-  private _isRootChild(parentPath: string, rootPath: string): boolean {
-    if (parentPath === '/') return true;
-    const normalized = parentPath.endsWith('/') ? parentPath : parentPath + '/';
-    return normalized === rootPath;
-  }
-
-  private _classifyTopLevel(name: string, content: Buffer): void {
-    if (name === '__properties_version1.0') {
-      this._entries.topPropsStream = content;
-    } else if (name.startsWith('__substg1.0_')) {
-      const tag = name.slice('__substg1.0_'.length);
-      this._entries.topSubstg[tag] = content;
-    }
+    return entries;
   }
 
   private _addToBucket(
@@ -177,30 +148,20 @@ class MsgParser {
   //  Message assembly
   // ------------------------------------------------------------------
 
-  private _assembleMessage(): ParsedEmail {
-    const raw = this._collectAllProperties();
-    return this._buildResult(raw);
-  }
-
-  private _collectAllProperties(): RawEmailData {
-    const tags: Record<string, unknown> = {};
-
-    if (this._entries.topPropsStream) {
-      const streamProps = this._readPropertyStream(this._entries.topPropsStream, 32);
-      Object.assign(tags, streamProps);
-    }
-
-    for (const [tag, content] of Object.entries(this._entries.topSubstg)) {
+  private _readBucket(stream: Buffer | null, substg: Record<string, Buffer>, headerSize: number, codePage?: number) {
+    const tags = stream ? this._readPropertyStream(stream, headerSize) : {};
+    for (const [tag, content] of Object.entries(substg)) {
       const value = this._readSubstgValue(content, tag);
       if (value !== undefined) tags[tag] = value;
     }
+    return this._resolveProperties(tags, codePage);
+  }
 
-    return {
-      properties: this._resolveProperties(tags),
-      recipients: this._parseRecipients(),
-      attachments: this._parseAttachments(),
-      size: this.sourceSize,
-    };
+  private _stringCodePage(properties: Record<string, unknown>): number | undefined {
+    for (const value of [properties.messageCodePage, properties.internetCodePage]) {
+      if (typeof value === 'number' && value > 0) return value;
+    }
+    return undefined;
   }
 
   // ------------------------------------------------------------------
@@ -262,7 +223,7 @@ class MsgParser {
         value = Number(buf.readBigUInt64LE(offset));
         break;
       default:
-        value = buf.slice(offset, offset + size);
+        value = Buffer.from(buf.subarray(offset, offset + size));
     }
     return value;
   }
@@ -276,7 +237,7 @@ class MsgParser {
 
     switch (type) {
       case 0x001e:
-        return content.toString('latin1').replace(/\0+$/, '');
+        return content;
       case 0x001f:
         return content.toString('ucs2').replace(/\0+$/, '');
       case 0x0102:
@@ -296,7 +257,7 @@ class MsgParser {
       case 0x0005:
         return content.length >= 8 ? content.readDoubleLE(0) : undefined;
       default:
-        return content;
+        return Buffer.from(content);
     }
   }
 
@@ -304,7 +265,7 @@ class MsgParser {
   //  Resolution: raw tags → named properties
   // ------------------------------------------------------------------
 
-  private _resolveProperties(tags: Record<string, unknown>): Record<string, unknown> {
+  private _resolveProperties(tags: Record<string, unknown>, inheritedCodePage?: number): Record<string, unknown> {
     const named: Record<string, { value: unknown; type: number }> = {};
 
     for (const [tag, value] of Object.entries(tags)) {
@@ -321,13 +282,15 @@ class MsgParser {
     }
 
     const result: Record<string, unknown> = {};
-    const codePageEntry = named.internetCodePage?.value;
-    const codePage = typeof codePageEntry === 'number' ? codePageEntry : undefined;
+    const codePage = this._stringCodePage({
+      messageCodePage: named.messageCodePage?.value,
+      internetCodePage: named.internetCodePage?.value,
+    }) ?? inheritedCodePage;
     for (const [name, { value, type }] of Object.entries(named)) {
-      result[name] = type === 0x001e && typeof value === 'string' && codePage
-        ? decodeBuffer(Buffer.from(value, 'latin1'), codePage)
-        : value;
-
+      result[name] = value;
+      if (type === 0x001e && Buffer.isBuffer(value)) {
+        result[name] = codePage ? decodeBuffer(value, codePage) : value.toString('latin1').replace(/\0+$/, '');
+      }
       if (name.endsWith('Time') && typeof result[name] === 'number' && result[name] > 0) {
         result[name] = this._fileTimeToDate(result[name] as number);
       }
@@ -355,7 +318,6 @@ class MsgParser {
 
   private _preferNew(newType: number, existingType: number): boolean {
     const unicode = 0x001f;
-    const ansi = 0x001e;
     if (newType === unicode && existingType !== unicode) return true;
     if (existingType === unicode && newType !== unicode) return false;
     return true;
@@ -365,22 +327,10 @@ class MsgParser {
   //  Recipients
   // ------------------------------------------------------------------
 
-  _parseRecipients(): RecipientInfo[] {
+  _parseRecipients(buckets: EntryStore['recipients'] = {}, codePage?: number): RecipientInfo[] {
     const result: RecipientInfo[] = [];
-
-    for (const [, bucket] of Object.entries(this._entries.recipients)) {
-      const tags: Record<string, unknown> = {};
-
-      if (bucket.props) {
-        Object.assign(tags, this._readPropertyStream(bucket.props));
-      }
-      for (const [tag, content] of Object.entries(bucket.substg)) {
-        const value = this._readSubstgValue(content, tag);
-        if (value !== undefined) tags[tag] = value;
-      }
-
-      const props = this._resolveProperties(tags);
-
+    for (const bucket of Object.values(buckets)) {
+      const props = this._readBucket(bucket.props, bucket.substg, 8, codePage);
       const recipient: RecipientInfo = {
         name: (props.recipientDisplayName as string) || (props.displayName as string) || null,
         email: (props.smtpEmailAddress as string) || (props.emailAddress as string) || null,
@@ -400,21 +350,10 @@ class MsgParser {
   //  Attachments
   // ------------------------------------------------------------------
 
-  _parseAttachments(): EmailAttachmentInfo[] {
+  _parseAttachments(buckets: EntryStore['attachments'] = {}, codePage?: number): EmailAttachmentInfo[] {
     const result: EmailAttachmentInfo[] = [];
-
-    for (const [, bucket] of Object.entries(this._entries.attachments)) {
-      const tags: Record<string, unknown> = {};
-
-      if (bucket.props) {
-        Object.assign(tags, this._readPropertyStream(bucket.props));
-      }
-      for (const [tag, content] of Object.entries(bucket.substg)) {
-        const value = this._readSubstgValue(content, tag);
-        if (value !== undefined) tags[tag] = value;
-      }
-
-      const props = this._resolveProperties(tags);
+    for (const bucket of Object.values(buckets)) {
+      const props = this._readBucket(bucket.props, bucket.substg, 8, codePage);
       const data = Buffer.isBuffer(props.attachmentData) ? props.attachmentData : null;
 
       const attachment: EmailAttachmentInfo = {
@@ -478,7 +417,7 @@ class MsgParser {
       ? decompressRtf(p.bodyRtfCompressed)
       : typeof p.bodyRtfCompressed === 'string' ? p.bodyRtfCompressed : null;
 
-    if (to.length === 0 && body) {
+    if (this.inferRecipientsFromBody && to.length === 0 && body) {
       const bodyHeaders = this._parseHeadersFromBody(body);
       if (bodyHeaders) {
         const fromBody = this._parseRecipientsFromHeaders(bodyHeaders);
@@ -514,7 +453,7 @@ class MsgParser {
       messageSize: typeof p.messageSize === 'number' ? p.messageSize : (raw.size ?? null),
       conversationTopic: (p.conversationTopic as string) || decodeMimeWords(parsedHeaders?.['thread-topic']),
       normalizedSubject: (p.normalizedSubject as string) || normalizeSubject(subject),
-      messageId: parsedHeaders?.['message-id'] || null,
+      messageId: (typeof p.internetMessageId === 'string' && p.internetMessageId) || parsedHeaders?.['message-id'] || null,
       headers: rawHeaders,
       parsedHeaders,
       preview: (p.preview as string) || createPreview(body, bodyHtml),
@@ -524,16 +463,26 @@ class MsgParser {
 
   private _mergeRecipients(primary: RecipientInfo[], fallback: RecipientInfo[]): RecipientInfo[] {
     if (primary.length === 0) return fallback;
-    if (fallback.length !== primary.length) return primary;
-    return primary.map((recipient, index) => ({
-      name: recipient.name || fallback[index]?.name || null,
-      email: this._isSmtpAddress(recipient.email)
-        ? recipient.email
-        : fallback[index]?.email || recipient.email || null,
-      type: recipient.type,
-    }));
+    if (!fallback.length) return primary;
+    const byAddress = indexRecipients(fallback, 'email');
+    const byName = indexRecipients(fallback, 'name');
+    const primaryNames = indexRecipients(primary, 'name');
+    const primaryAddresses = indexRecipients(primary, 'email');
+    return primary.map(recipient => {
+      if (recipient.email && this._isSmtpAddress(recipient.email)) {
+        const match = byAddress.get(recipient.email.toLowerCase());
+        return match && !recipient.name ? { ...recipient, name: match.name } : recipient;
+      }
+      const name = recipient.name?.trim().toLowerCase();
+      const match = name && primaryNames.get(name) === recipient ? byName.get(name) : null;
+      const address = match?.email?.toLowerCase();
+      if (match && address && this._isSmtpAddress(address) &&
+          byAddress.get(address) === match && !primaryAddresses.has(address)) {
+        return { ...recipient, email: match.email };
+      }
+      return recipient;
+    });
   }
-
   private _mergeSender(primary: EmailRecipient | null, fallback: EmailRecipient | null): EmailRecipient | null {
     if (!primary) return fallback;
     if (!fallback) return primary;
@@ -550,16 +499,6 @@ class MsgParser {
   // ------------------------------------------------------------------
   //  Utilities
   // ------------------------------------------------------------------
-
-  private _entryName(path: string): string {
-    const idx = path.lastIndexOf('/');
-    return idx >= 0 ? path.slice(idx + 1) : path;
-  }
-
-  private _parentPath(path: string): string {
-    const idx = path.lastIndexOf('/');
-    return idx > 0 ? path.slice(0, idx) : '/';
-  }
 
   private _makeTagStr(propId: number, propType: number): string {
     const id = propId.toString(16).padStart(4, '0').toLowerCase();
